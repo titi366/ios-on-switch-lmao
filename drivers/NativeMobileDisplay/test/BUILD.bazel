@@ -229,6 +229,15 @@ host_test(
     ],
 )
 
+host_test(
+    name = "tegra_panel_id_test",
+    srcs = [
+        "tegra_panel_id_test.cpp",
+        "//drivers/NativeMobileDisplay:TegraLcdPanel.h",
+        "//drivers/NativeMobileDisplay:TegraPanelId.h",
+    ],
+)
+
 # SwitchWindowAperture.h (display.completion_flip winbuf_alias): window A's direct apertures written and read back both
 # ways against a model of DC A that aliases them and one that does not, every word and the access state put back.
 host_test(

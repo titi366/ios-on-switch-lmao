@@ -171,6 +171,10 @@ int tegra_gpio_set_debounce(unsigned gpio, unsigned ms);
 // the controller could not be started.
 int tegra_gpio_output(unsigned gpio, int value);
 
+// Hands a pin back to its pad's special function (CNF 0, as hekate gpio_config SPIO): the PWM pad of the LCD backlight driver.
+// The pinmux must already select the function. 0 on success, -1 for a bad pin or if the controller could not be started.
+int tegra_gpio_special_function(unsigned gpio);
+
 // System sleep (drivers/SwitchSuspend): save every port before SC7 and write it back after, with the controller's
 // clock re-enabled. Boot CPU, interrupts off, other cores off; no-ops before tegra_gpio_start().
 void tegra_gpio_suspend(void);

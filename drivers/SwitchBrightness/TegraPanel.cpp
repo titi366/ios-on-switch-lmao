@@ -36,6 +36,9 @@ extern "C" {
 }
 #include <pexpert/pexpert.h>
 #include "../ArmGIC/SwitchInterrupts.h"
+#include "../NativeMobileDisplay/TegraDisplayPower.h"
+#include "../NativeMobileDisplay/TegraPanelId.h"
+#include "../TegraGPIO/TegraGPIO.h"
 #include "SwitchBrightness.h"
 #include "TegraPanel.h"
 #include "TegraPanelSteps.h"
@@ -68,6 +71,21 @@ enum : uint32_t {
 };
 
 constexpr uint32_t kDisp1 = 1u << 27, kDsiClock = 1u << 16;
+
+// The LCD models' backlight: the WLED driver's PWM block (hekate display_backlight_pwm_init, 25 kHz from CLK_M / 3), duty 0 to
+// 255 in bits 23:16 of PWM_CSR_0, on the LCD_BL_PWM pad. CAR offsets are bytes; the PWM clock is L17.
+constexpr vm_offset_t kPwmPA = 0x7000A000, kPinmuxPA = 0x70003000;
+enum : uint32_t {
+    RST_DEV_L_SET = 0x300,
+    RST_DEV_L_CLR = 0x304,
+    CLK_ENB_L_SET = 0x320,
+    CLK_ENB_L_CLR = 0x324,
+    CLK_SOURCE_PWM = 0x110,
+};
+constexpr uint32_t kPwmClock = 1u << 17, kPwmClockSource = (6u << 29) | 4;
+constexpr uint32_t kPwmEnable = 1u << 31, kPwmDutyShift = 16, kPwmDutyMax = 255;
+constexpr uint32_t kPinmuxLcdBlPwm = 0x1FC, kPinmuxFunctionMask = 3, kPinmuxPwm0 = 1;
+constexpr unsigned kWledPwmGpio = TEGRA_GPIO(V, 0);
 
 // Display controller A, word indices. DISPLAY_COMMAND bits 6:5 are the controller mode, 0 = stopped.
 enum : uint32_t {
@@ -124,8 +142,11 @@ uint64_t gStepDeadline;  // mach absolute time the step timer was last armed for
 
 IOLock *volatile gLock;  // serializes commands
 volatile uint8_t *gCar;
-SwitchMMIOWords gDc, gDsi;
+SwitchMMIOWords gDc, gDsi, gPwm, gPinmux;
 bool gControlSent, gHaveLevel;
+bool gPwmStarted;
+bool gKindKnown;
+tegra_panel_id::Kind gKind;
 unsigned gLevel;
 
 IOLock *makeLock(IOLock *volatile *slot)
@@ -305,9 +326,74 @@ int sendBrightness(unsigned level, bool panicOnLoss = true)
     return sendPacket(words, 2, "brightness", panicOnLoss);
 }
 
+tegra_panel_id::Kind panelKind()
+{
+    if (!__atomic_load_n(&gKindKnown, __ATOMIC_ACQUIRE)) {
+        gKind = tegra_panel_id::kindOf(tegra_display_panel_id());
+        __atomic_store_n(&gKindKnown, true, __ATOMIC_RELEASE);
+    }
+    return gKind;
+}
+
+bool isLcd()
+{
+    return tegra_panel_id::isLcd(panelKind());
+}
+
+// Under the lock. The PWM block's state is lost across SC7, so the first brightness after a power-off starts it again as hekate
+// display_backlight_pwm_init does: clock source, 25 kHz, pad on PWM0.
+void startPwm()
+{
+    if (gPwmStarted)
+        return;
+    if (!gPwm) {
+        gPwm = SwitchMMIOWords(switch_mmio_map(kPwmPA, 0x100));
+        gPinmux = SwitchMMIOWords(switch_mmio_map(kPinmuxPA, 0x1000));
+        if (!gCar)
+            gCar = switch_mmio_map(kCarPA, 0x1000);
+    }
+    if (!gPwm || !gPinmux || !gCar)
+        panic("TegraPanel: cannot map the backlight PWM");
+    // SwitchThermal's fan is PWM1 of the same block and clock: a reset here would drop its duty, so only a block that is not
+    // running is started.
+    if (!(switch_mmio_read32(gCar, CLK_OUT_ENB_L) & kPwmClock) || (switch_mmio_read32(gCar, RST_DEVICES_L) & kPwmClock)) {
+        switch_mmio_write32(gCar, RST_DEV_L_SET, kPwmClock);
+        switch_mmio_write32(gCar, CLK_ENB_L_CLR, kPwmClock);
+        switch_mmio_write32(gCar, CLK_SOURCE_PWM, kPwmClockSource);
+        switch_mmio_write32(gCar, CLK_ENB_L_SET, kPwmClock);
+        IODelay(2);
+        switch_mmio_write32(gCar, RST_DEV_L_CLR, kPwmClock);
+        (void)switch_mmio_read32(gCar, RST_DEV_L_SET);
+    }
+    gPwm[0] = kPwmEnable;
+    gPinmux[kPinmuxLcdBlPwm / 4] = (gPinmux[kPinmuxLcdBlPwm / 4] & ~kPinmuxFunctionMask) | kPinmuxPwm0;
+    IODelay(2);
+    tegra_gpio_special_function(kWledPwmGpio);
+    gPwmStarted = true;
+}
+
+// Under the lock.
+int setPwmLevel(unsigned level)
+{
+    startPwm();
+    const uint32_t duty = level * kPwmDutyMax / TEGRA_PANEL_BRIGHTNESS_MAX;
+    gPwm[0] = kPwmEnable | (duty << kPwmDutyShift);
+    return 0;
+}
+
+// Under the lock. The LCD models have no brightness command, so the backlight goes off at once; the OLED's dims over six frames.
+int backlightOff(bool panicOnLoss = true)
+{
+    if (isLcd())
+        return setPwmLevel(0);
+    return sendBrightness(0, panicOnLoss);
+}
+
 // Under the lock.
 int setBrightness(unsigned level)
 {
+    if (isLcd())
+        return setPwmLevel(level);
     int result = 0;
     if (!gControlSent) {
         result = sendCommand(kControlDisplay, kBrightnessControl | kDimmingControl, "brightness control");
@@ -318,10 +404,27 @@ int setBrightness(unsigned level)
     return result;
 }
 
+// The duty hekate left on the LCD models' PWM, read only while the PWM clock runs: a gated block stalls the bus.
+int lcdBootLevel()
+{
+    if (!gCar)
+        return -1;
+    if (!(switch_mmio_read32(gCar, CLK_OUT_ENB_L) & kPwmClock) || (switch_mmio_read32(gCar, RST_DEVICES_L) & kPwmClock))
+        return -1;
+    if (!gPwm)
+        gPwm = SwitchMMIOWords(switch_mmio_map(kPwmPA, 0x100));
+    if (!gPwm)
+        return -1;
+    const uint32_t duty = (gPwm[0] >> kPwmDutyShift) & kPwmDutyMax;
+    return duty ? static_cast<int>(duty * TEGRA_PANEL_BRIGHTNESS_MAX / kPwmDutyMax) : -1;
+}
+
 int bootLevel()
 {
     if (!displayRunning())
         return -1;
+    if (isLcd())
+        return lcdBootLevel();
     const uint32_t duty = gDc[DC_COM_SCRATCH_REGISTER_B];
     if (!duty || duty > 255)
         return -1;
@@ -365,10 +468,12 @@ extern "C" int tegra_panel_power_off(void)
                 gHaveLevel = true;
             }
         }
-        int result = sendBrightness(0);
+        const bool lcd = isLcd();
+        int result = backlightOff();
         if (result)
             return result;
-        IOSleep(100);  // hekate _display_dsi_backlight_brightness: the panel's dimming ramp
+        if (!lcd)
+            IOSleep(100);  // hekate _display_dsi_backlight_brightness: the panel's dimming ramp
         result = sendCommand(kDisplayOff, "display off");
         if (result)
             return result;
@@ -376,8 +481,9 @@ extern "C" int tegra_panel_power_off(void)
         result = sendCommand(kEnterSleep, "sleep in");
         if (result)
             return result;
-        IOSleep(120);
+        IOSleep(lcd ? 50 : 120);
         gControlSent = false;  // sent again on wake, as L4T's init list does
+        gPwmStarted = false;   // the PWM block does not survive the panel's power-down
         return 0;
     });
 }
@@ -399,9 +505,11 @@ extern "C" int tegra_panel_shutdown_off(void)
         IOLog("TegraPanel: shutdown skipped panel off: command lock busy\n");
         return -1;
     }
-    int result = sendBrightness(0, false);
+    const bool lcd = isLcd();
+    int result = backlightOff(false);
     if (!result) {
-        IOSleep(100);
+        if (!lcd)
+            IOSleep(100);
         result = sendCommand(kDisplayOff, "display off", false);
     }
     if (!result) {
@@ -409,8 +517,9 @@ extern "C" int tegra_panel_shutdown_off(void)
         result = sendCommand(kEnterSleep, "sleep in", false);
     }
     if (!result) {
-        IOSleep(120);
+        IOSleep(lcd ? 50 : 120);
         gControlSent = false;
+        gPwmStarted = false;
     }
     IOLockUnlock(lock);
     return result;
@@ -426,10 +535,12 @@ extern "C" int tegra_panel_power_on(int level)
         if (result)
             return result;
         IOSleep(180);
-        result = sendCommand(kControlDisplay, kBrightnessControl | kDimmingControl, "brightness control");
-        if (result)
-            return result;
-        gControlSent = true;
+        if (!isLcd()) {
+            result = sendCommand(kControlDisplay, kBrightnessControl | kDimmingControl, "brightness control");
+            if (result)
+                return result;
+            gControlSent = true;
+        }
         result = sendCommand(kDisplayOn, "display on");
         if (result)
             return result;
@@ -442,7 +553,7 @@ extern "C" int tegra_panel_power_on(int level)
         }
         if (target > TEGRA_PANEL_BRIGHTNESS_MAX)
             target = TEGRA_PANEL_BRIGHTNESS_MAX;
-        result = sendBrightness(target);
+        result = isLcd() ? setPwmLevel(target) : sendBrightness(target);
         if (result)
             return result;
         gLevel = target;

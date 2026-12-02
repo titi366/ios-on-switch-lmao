@@ -235,6 +235,7 @@ public:
 
     void setDebounce(unsigned pin, unsigned ms);
     void setOutput(unsigned pin, bool high);
+    void setSpecialFunction(unsigned pin);
 };
 
 OSDefineMetaClassAndStructors(TegraGPIO, IOInterruptController)
@@ -636,6 +637,11 @@ void TegraGPIO::setOutput(unsigned pin, bool high)
     maskWrite(pin, MSK_CNF, true);
 }
 
+void TegraGPIO::setSpecialFunction(unsigned pin)
+{
+    maskWrite(pin, MSK_CNF, false);
+}
+
 // The output enable goes off before the pin leaves its special function, and comes back after it returns, so the pad
 // is released throughout. Masked writes: atomic per pin.
 int TegraGPIO::sample(unsigned pin, unsigned *config)
@@ -767,5 +773,13 @@ extern "C" int tegra_gpio_output(unsigned gpio, int value)
     if (gpio >= TEGRA_GPIO_COUNT || (!gController && tegra_gpio_start()))
         return -1;
     gController->setOutput(gpio, value != 0);
+    return 0;
+}
+
+extern "C" int tegra_gpio_special_function(unsigned gpio)
+{
+    if (gpio >= TEGRA_GPIO_COUNT || (!gController && tegra_gpio_start()))
+        return -1;
+    gController->setSpecialFunction(gpio);
     return 0;
 }

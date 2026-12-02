@@ -87,6 +87,7 @@
 #include "SwitchPlaneSlot.h"
 #include "TegraDisplayColor.h"
 #include "TegraDisplayPower.h"
+#include "TegraPanelId.h"
 #include "../SwitchPower/SwitchPower.h"
 #include "../SwitchPower/SwitchEMC.h"
 #include "../SwitchPower/SwitchDisplayBandwidth.h"
@@ -6067,9 +6068,9 @@ static NativeLegacyDisplay *sc7Display(const char *step)
     if (!display || !display->getWorkLoop())
         panic("SwitchDisplay: %s before the display started", step);
     const uint32_t panel = tegra_display_panel_id();
-    if (panel != TEGRA_DISPLAY_PANEL_AMS699VC01) {
-        panic("SwitchDisplay: %s: panel %#x has no cold init here (only the OLED's AMS699VC01, %#x)", step, panel,
-              TEGRA_DISPLAY_PANEL_AMS699VC01);
+    if (!tegra_panel_id::isSupported(tegra_panel_id::kindOf(panel))) {
+        panic("SwitchDisplay: %s: panel %#x has no cold init here (only the OLED's AMS699VC01 and the 6.2\" LCDs)", step,
+              panel);
     }
     return display;
 }
